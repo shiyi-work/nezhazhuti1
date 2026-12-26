@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: project-pr-ci-${{ github.event.pull_request.number || github.ref }}
+  group: project-pr-ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -34,24 +34,33 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == "merge_group" ]]; then
             test "$GITHUB_SHA" = "$QUEUE_SHA"
           fi
+          set -eo pipefail
           # 只解析静态文件，不加载外部网址和页面脚本。
           python3 -I -B - <<'PY'
           from html.parser import HTMLParser
           from pathlib import Path
           from urllib.parse import unquote, urlsplit
+          import re
+
+          # 只检查文档骨架，忽略其他 HTML 标签，避免要求空元素成对闭合。
+          STRUCTURE = ("html", "head", "title", "/title", "/head", "body", "/body", "/html")
 
 
           class Page(HTMLParser):
               def __init__(self):
                   super().__init__()
-                  self.start = []
-                  self.end = []
+                  self.structure = []
+                  self.script_starts = 0
+                  self.script_ends = 0
                   self.ids = set()
                   self.refs = set()
                   self.local = set()
 
               def handle_starttag(self, tag, attrs):
-                  self.start.append(tag)
+                  if tag in STRUCTURE:
+                      self.structure.append(tag)
+                  elif tag == "script":
+                      self.script_starts += 1
                   values = dict(attrs)
                   if element := values.get("id"):
                       if element in self.ids:
@@ -64,19 +73,23 @@ jobs:
                           if uri.path and not uri.path.startswith("/"):
                               self.local.add(unquote(uri.path))
                           elif not uri.path and uri.fragment:
-                              self.refs.add(unquote(uri.fragment))
+                              fragment = unquote(uri.fragment)
+                              if "{{" not in fragment and "}}" not in fragment:
+                                  self.refs.add(fragment)
 
               def handle_endtag(self, tag):
-                  self.end.append(tag)
+                  if tag in STRUCTURE:
+                      self.structure.append("/" + tag)
+                  elif tag == "script":
+                      self.script_ends += 1
 
 
           def validate(filename):
               page = Page()
               page.feed(Path(filename).read_text(encoding="utf-8-sig"))
               page.close()
-              for tag in ("html", "head", "title", "body"):
-                  if page.start.count(tag) != 1 or page.end.count(tag) != 1:
-                      raise SystemExit(f"{filename} 的 {tag} 标签不完整或重复")
+              if tuple(page.structure) != STRUCTURE:
+                  raise SystemExit(f"{filename} 的文档骨架标签缺失、重复或顺序错误")
               if not page.refs.issubset(page.ids):
                   raise SystemExit(f"{filename} 存在缺失的页内锚点")
               for resource in page.local:
@@ -88,14 +101,17 @@ jobs:
               return page
 
 
-          import re
-
           home = validate("home.html")
-          if "app" not in home.ids or home.start.count("script") != home.end.count("script"):
+          if "app" not in home.ids or home.script_starts != home.script_ends:
               raise SystemExit("主题挂载点或脚本标签异常")
           source = Path("home.html").read_text(encoding="utf-8-sig")
-          if source.count("{{") != source.count("}}"):
-              raise SystemExit("模板表达式未配对")
+          # 结束符不能先于开始符，两个开始符或两个结束符也不能相邻。
+          delimiters = re.findall(r"{{|}}", source)
+          if len(delimiters) % 2 or any(
+              token != ("{{" if index % 2 == 0 else "}}")
+              for index, token in enumerate(delimiters)
+          ):
+              raise SystemExit("模板表达式未配对或分隔符顺序错误")
           depth = 0
           for command in re.findall(r"{{[-\s]*(if|range|with|block|define|end)\b", source):
               depth += -1 if command == "end" else 1
