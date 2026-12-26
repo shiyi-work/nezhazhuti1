@@ -23,11 +23,17 @@ jobs:
       - name: 检出待合并的提交
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: 校验提交与项目内容
+        env:
+          QUEUE_SHA: ${{ github.event.merge_group.head_sha }}
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == "merge_group" ]]; then
+            test "$GITHUB_SHA" = "$QUEUE_SHA"
+          fi
           # 只解析静态文件，不加载外部网址和页面脚本。
           python3 -I -B - <<'PY'
           from html.parser import HTMLParser
@@ -73,6 +79,12 @@ jobs:
                       raise SystemExit(f"{filename} 的 {tag} 标签不完整或重复")
               if not page.refs.issubset(page.ids):
                   raise SystemExit(f"{filename} 存在缺失的页内锚点")
+              for resource in page.local:
+                  if "{{" in resource or "}}" in resource:
+                      continue
+                  target = (Path(filename).parent / resource).resolve()
+                  if not target.is_relative_to(Path.cwd()) or not target.is_file():
+                      raise SystemExit("本地引用资源缺失或超出仓库")
               return page
 
 
