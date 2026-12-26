@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: project-pr-ci-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
+  group: project-pr-ci-${{ github.event.pull_request.number || github.event.merge_group.head_sha || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   checks:
@@ -23,24 +23,73 @@ jobs:
       - name: 检出待合并的提交
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.merge_group.head_sha || github.sha }}
           persist-credentials: false
       - name: 校验提交与项目内容
         env:
           QUEUE_SHA: ${{ github.event.merge_group.head_sha }}
         shell: bash
         run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          expected="$GITHUB_SHA"
           if [[ "$GITHUB_EVENT_NAME" == "merge_group" ]]; then
-            test "$GITHUB_SHA" = "$QUEUE_SHA"
+            expected="${QUEUE_SHA:?缺少合并组提交}"
           fi
+          test "$(git rev-parse HEAD)" = "$expected"
           set -eo pipefail
+          # 只用标准库解析模板，不调用模板函数，也不执行或渲染页面。构建目录与仓库分离。
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          cat > "$tmp/parse.go" <<'GO'
+          package main
+
+          import (
+              "fmt"
+              "io"
+              "os"
+              "text/template/parse"
+          )
+
+          func valid(source string) bool {
+              tree := parse.New("home.html")
+              // 宿主应用定义了 tr、ts 等辅助函数。这里只检查语法和块边界。
+              tree.Mode = parse.SkipFuncCheck
+              _, err := tree.Parse(source, "", "", make(map[string]*parse.Tree))
+              return err == nil
+          }
+
+          func main() {
+              for _, example := range []string{
+                  "<style>@media print{body{display:none}}</style>",
+                  "<script>const x = {user:{active:true}}</script>",
+                  "{{ .Title }}{{ if .Enabled }}{{ tr .Name }}{{ end }}",
+              } {
+                  if !valid(example) {
+                      fmt.Fprintln(os.Stderr, "合法的页面文本或模板表达式被误拒")
+                      os.Exit(1)
+                  }
+              }
+              if valid("{{ .Title") || valid("}} .Title {{") || valid("{{ if .Enabled }}") || valid("{{ end }}") {
+                  fmt.Fprintln(os.Stderr, "模板分隔符或块边界检查失效")
+                  os.Exit(1)
+              }
+              source, err := io.ReadAll(os.Stdin)
+              if err != nil || !valid(string(source)) {
+                  fmt.Fprintln(os.Stderr, "首页 Go 模板读取或语法检查失败")
+                  os.Exit(1)
+              }
+          }
+          GO
+          (
+              cd "$tmp"
+              GOWORK=off GOENV=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GO111MODULE=off \
+                  CGO_ENABLED=0 GOMAXPROCS=1 go run -p 1 parse.go
+          ) < home.html
+
           # 只解析静态文件，不加载外部网址和页面脚本。
           python3 -I -B - <<'PY'
           from html.parser import HTMLParser
           from pathlib import Path
           from urllib.parse import unquote, urlsplit
-          import re
 
           # 只检查文档骨架，忽略其他 HTML 标签，避免要求空元素成对闭合。
           STRUCTURE = ("html", "head", "title", "/title", "/head", "body", "/body", "/html")
@@ -53,6 +102,7 @@ jobs:
                   self.script_starts = 0
                   self.script_ends = 0
                   self.ids = set()
+                  self.named_anchors = set()
                   self.refs = set()
                   self.local = set()
 
@@ -62,10 +112,13 @@ jobs:
                   elif tag == "script":
                       self.script_starts += 1
                   values = dict(attrs)
-                  if element := values.get("id"):
+                  element = values.get("id")
+                  if element and "{{" not in element and "}}" not in element:
                       if element in self.ids:
                           raise SystemExit("重复的 HTML 元素 ID")
                       self.ids.add(element)
+                  if tag == "a" and values.get("name"):
+                      self.named_anchors.add(values["name"])
                   link = values.get("href") or values.get("src")
                   if link:
                       uri = urlsplit(link)
@@ -84,13 +137,14 @@ jobs:
                       self.script_ends += 1
 
 
-          def validate(filename):
+          def validate(source, filename="home.html"):
               page = Page()
-              page.feed(Path(filename).read_text(encoding="utf-8-sig"))
+              page.feed(source)
               page.close()
               if tuple(page.structure) != STRUCTURE:
                   raise SystemExit(f"{filename} 的文档骨架标签缺失、重复或顺序错误")
-              if not page.refs.issubset(page.ids):
+              if any(ref.lower() != "top" and ref not in page.ids and ref not in page.named_anchors
+                     for ref in page.refs):
                   raise SystemExit(f"{filename} 存在缺失的页内锚点")
               for resource in page.local:
                   if "{{" in resource or "}}" in resource:
@@ -101,23 +155,22 @@ jobs:
               return page
 
 
-          home = validate("home.html")
+          # 静态锚点回归。模板变量只在页面实际渲染后才能确定。
+          def sample(markup):
+              return validate("<html><head><title>x</title></head><body>" + markup + "</body></html>")
+
+
+          sample('<div id="{{ .ID }}"></div><span id="{{ .ID }}"></span>')
+          sample('<a href="#TOP">top</a><a name="item"></a><a href="#item">item</a>')
+          for bad in ('<div id="x"></div><span id="x"></span>', '<a href="#missing">missing</a>'):
+              try:
+                  sample(bad)
+              except SystemExit:
+                  continue
+              raise SystemExit("重复静态 ID 或缺失锚点未被拦截")
+
+          home = validate(Path("home.html").read_text(encoding="utf-8-sig"))
           if "app" not in home.ids or home.script_starts != home.script_ends:
               raise SystemExit("主题挂载点或脚本标签异常")
-          source = Path("home.html").read_text(encoding="utf-8-sig")
-          # 结束符不能先于开始符，两个开始符或两个结束符也不能相邻。
-          delimiters = re.findall(r"{{|}}", source)
-          if len(delimiters) % 2 or any(
-              token != ("{{" if index % 2 == 0 else "}}")
-              for index, token in enumerate(delimiters)
-          ):
-              raise SystemExit("模板表达式未配对或分隔符顺序错误")
-          depth = 0
-          for command in re.findall(r"{{[-\s]*(if|range|with|block|define|end)\b", source):
-              depth += -1 if command == "end" else 1
-              if depth < 0:
-                  raise SystemExit("模板结束标记多余")
-          if depth:
-              raise SystemExit("模板代码块未闭合")
-          print("首页结构和模板标记检查通过")
+          print("首页结构和模板语法检查通过")
           PY
