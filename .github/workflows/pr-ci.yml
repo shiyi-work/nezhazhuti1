@@ -1,0 +1,95 @@
+name: Project PR CI
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+  merge_group:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: project-pr-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Project PR CI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: 检出待合并的提交
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 校验提交与项目内容
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          # 只解析静态文件，不加载外部网址和页面脚本。
+          python3 -I -B - <<'PY'
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.parse import unquote, urlsplit
+
+
+          class Page(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.start = []
+                  self.end = []
+                  self.ids = set()
+                  self.refs = set()
+                  self.local = set()
+
+              def handle_starttag(self, tag, attrs):
+                  self.start.append(tag)
+                  values = dict(attrs)
+                  if element := values.get("id"):
+                      if element in self.ids:
+                          raise SystemExit("重复的 HTML 元素 ID")
+                      self.ids.add(element)
+                  link = values.get("href") or values.get("src")
+                  if link:
+                      uri = urlsplit(link)
+                      if not uri.scheme and not uri.netloc:
+                          if uri.path and not uri.path.startswith("/"):
+                              self.local.add(unquote(uri.path))
+                          elif not uri.path and uri.fragment:
+                              self.refs.add(unquote(uri.fragment))
+
+              def handle_endtag(self, tag):
+                  self.end.append(tag)
+
+
+          def validate(filename):
+              page = Page()
+              page.feed(Path(filename).read_text(encoding="utf-8-sig"))
+              page.close()
+              for tag in ("html", "head", "title", "body"):
+                  if page.start.count(tag) != 1 or page.end.count(tag) != 1:
+                      raise SystemExit(f"{filename} 的 {tag} 标签不完整或重复")
+              if not page.refs.issubset(page.ids):
+                  raise SystemExit(f"{filename} 存在缺失的页内锚点")
+              return page
+
+
+          import re
+
+          home = validate("home.html")
+          if "app" not in home.ids or home.start.count("script") != home.end.count("script"):
+              raise SystemExit("主题挂载点或脚本标签异常")
+          source = Path("home.html").read_text(encoding="utf-8-sig")
+          if source.count("{{") != source.count("}}"):
+              raise SystemExit("模板表达式未配对")
+          depth = 0
+          for command in re.findall(r"{{[-\s]*(if|range|with|block|define|end)\b", source):
+              depth += -1 if command == "end" else 1
+              if depth < 0:
+                  raise SystemExit("模板结束标记多余")
+          if depth:
+              raise SystemExit("模板代码块未闭合")
+          print("首页结构和模板标记检查通过")
+          PY
